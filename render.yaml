@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: veromed-uzhhorod
+    runtime: node
+    plan: free
+    buildCommand: node --check server.mjs
+    startCommand: node server.mjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "24"
+# Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID manually in Render Environment.
+# They are optional for the initial deployment; never put their values here.
