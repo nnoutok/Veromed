@@ -1,5 +1,7 @@
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { gzipSync, brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { handleBookingRequest } from "./lib/booking.mjs";
@@ -65,10 +67,84 @@ function sendJson(response, status, data, { close = false } = {}) {
   response.end(JSON.stringify(data));
 }
 
+
+// Only content-hashed files in public/assets are eligible for public delivery.
+// Request paths are matched against this fixed inventory, never resolved on disk.
+function createStaticResponder() {
+  const assetsPath = path.join(path.dirname(PAGE_PATH), 'assets');
+  let inventory;
+  const cache = new Map();
+  const types = { '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.woff2': 'font/woff2' };
+  async function assetFiles() {
+    inventory ||= readdir(assetsPath, { withFileTypes: true }).then(entries => new Set(
+      entries.filter(entry => entry.isFile() && /^(font|image)\.[a-f0-9]{12}\.(woff2|jpg|svg)$/.test(entry.name)).map(entry => entry.name)
+    )).catch(error => { inventory = undefined; if (error.code === 'ENOENT') return new Set(); throw error; });
+    return inventory;
+  }
+  function load(file) {
+    if (!cache.has(file)) cache.set(file, readFile(file).then(bytes => {
+      const representations = { identity: bytes };
+      if (/\.(html|svg)$/.test(file)) {
+        representations.br = brotliCompressSync(bytes, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } });
+        representations.gzip = gzipSync(bytes, { level: 6 });
+      }
+      return Object.fromEntries(Object.entries(representations).map(([encoding, body]) => [encoding, {
+        body, etag: '"' + createHash('sha256').update(body).digest('hex') + '"'
+      }]));
+    }).catch(error => { cache.delete(file); throw error; }));
+    return cache.get(file);
+  }
+  return async (request, response, route, method) => {
+    let file;
+    const isPage = route === '/' || route === '/index.html';
+    if (isPage) file = PAGE_PATH;
+    else if (route.startsWith('/assets/')) {
+      const name = route.slice('/assets/'.length);
+      if ((await assetFiles()).has(name)) file = path.join(assetsPath, name);
+    }
+    if (!file) return false;
+    if (method !== 'GET' && method !== 'HEAD') {
+      response.setHeader('Allow', 'GET, HEAD');
+      sendJson(response, 405, { ok: false }, { close: true });
+      return true;
+    }
+    const variants = await load(file);
+    const accepted = new Map();
+    for (const part of String(request.headers['accept-encoding'] || '').split(',')) {
+      const [name, ...parameters] = part.trim().toLowerCase().split(';');
+      const parameter = parameters.map(item => item.trim()).find(item => item.startsWith('q='));
+      const quality = parameter === undefined ? 1 : Number(parameter.slice(2));
+      if (name) accepted.set(name, Number.isFinite(quality) && quality >= 0 && quality <= 1 ? quality : 0);
+    }
+    const quality = name => accepted.get(name) ?? (name === 'identity' ? (accepted.get('*') === 0 ? 0 : 1) : accepted.get('*') ?? 0);
+    const encoding = ['br', 'gzip', 'identity'].filter(name => variants[name] && quality(name) > 0).sort((a, b) => quality(b) - quality(a))[0];
+    if (!encoding) { sendJson(response, 406, { ok: false }); return true; }
+    const { body, etag } = variants[encoding];
+    const headers = {
+      'Content-Type': types[path.extname(file)],
+      'Cache-Control': isPage ? 'no-cache' : 'public, max-age=31536000, immutable',
+      'Vary': 'Accept-Encoding',
+      'ETag': etag,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      ...(encoding === 'identity' ? {} : { 'Content-Encoding': encoding }),
+    };
+    const validators = String(request.headers['if-none-match'] || '').split(',').map(value => value.trim().replace(/^W\//, ''));
+    if (validators.includes('*') || validators.includes(etag)) {
+      response.writeHead(304, headers);
+      response.end();
+    } else {
+      response.writeHead(200, { ...headers, 'Content-Length': body.length });
+      response.end(method === 'HEAD' ? undefined : body);
+    }
+    return true;
+  };
+}
+
 export function createAppServer({ env = process.env, send = fetch } = {}) {
   const trustedOrigin = configuredOrigin(env);
   const production = env.NODE_ENV === "production" || env.RENDER === "true" || Boolean(env.RENDER_EXTERNAL_URL);
-  let pagePromise;
+  const serveStatic = createStaticResponder();
   let requestWindow = { started: 0, count: 0 };
   const server = http.createServer({ maxHeaderSize: 16384 }, async (request, response) => {
     // Match a fixed allowlist against the raw path. Never resolve caller paths on disk.
@@ -81,13 +157,7 @@ export function createAppServer({ env = process.env, send = fetch } = {}) {
         response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
         return response.end(method === "HEAD" ? undefined : "ok\n");
       }
-      if (route === "/" || route === "/index.html") {
-        if (method !== "GET" && method !== "HEAD") return sendJson(response, 405, { ok: false });
-        pagePromise ||= readFile(PAGE_PATH).catch(error => { pagePromise = undefined; throw error; });
-        const page = await pagePromise;
-        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": page.length, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin" });
-        return response.end(method === "HEAD" ? undefined : page);
-      }
+      if (await serveStatic(request, response, route, method)) return;
       if (route !== "/api/booking" && route !== "/api/booking/status") return sendJson(response, 404, { ok: false }, { close: true });
 
       let origin = trustedOrigin;
