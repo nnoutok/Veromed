@@ -281,6 +281,7 @@ fbq('track', 'PageView');
     const button = form.querySelector('[type=submit]');
     const name = form.elements.name, phone = form.elements.phone;
     let ready = false, sending = false;
+    let bookingId = null, bookingSignature = '';
     const status = document.createElement('p');
     status.className = 'form-error'; status.setAttribute('role', 'alert'); status.hidden = true;
     button.after(status);
@@ -301,20 +302,22 @@ fbq('track', 'PageView');
       const national = digits.startsWith('380') ? digits.slice(3) : digits.startsWith('0') ? digits.slice(1) : digits;
       if (name.value.trim().length < 2) { name.setCustomValidity('Вкажіть ваше ім’я.'); name.reportValidity(); return; }
       if (!/^[1-9]\d{8}$/.test(national)) { phone.setCustomValidity('Перевірте номер телефону.'); phone.reportValidity(); return; }
+      const signature = name.value.trim() + '|' + national;
+      if (!bookingId || signature !== bookingSignature) { bookingId = crypto.randomUUID(); bookingSignature = signature; }
       sending = true; button.disabled = true; name.disabled = true; phone.disabled = true;
       button.textContent = 'Надсилаємо…'; status.hidden = true;
       trackBookingEvent('trackCustom', 'FormSubmit');
       try {
         const response = await fetch('/api/booking', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15000),
-          body: JSON.stringify({ name: name.value.trim(), phone: '+380' + national, website: form.elements.website.value }),
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(45000),
+          body: JSON.stringify({ name: name.value.trim(), phone: '+380' + national, website: form.elements.website.value, bookingId }),
         });
         const result = await response.json();
         if (!response.ok || result.ok !== true) throw new Error(result.message || 'Не вдалося надіслати заявку. Зателефонуйте: +380 67 332 33 84.');
         const success = document.createElement('div');
         success.className = 'form-success'; success.setAttribute('role', 'status'); success.tabIndex = -1;
         success.innerHTML = '<span class="success-icon" aria-hidden="true">✓</span><h3>Дякуємо за заявку!</h3><p>Адміністратор зателефонує вам, щоб узгодити дату й час консультації.</p><button class="text-button" type="button">Повернутися до форми</button>';
-        form.hidden = true; form.after(success); form.reset(); success.focus();
+        form.hidden = true; form.after(success); form.reset(); success.focus(); bookingId = null; bookingSignature = '';
         success.querySelector('button').addEventListener('click', () => { success.remove(); form.hidden = false; name.focus(); });
         trackBookingEvent('track', 'Lead');
       } catch (error) {
