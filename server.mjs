@@ -135,7 +135,7 @@ export function createAppServer({ env = process.env, send = fetch } = {}) {
   server.keepAliveTimeout = 5000;
   server.maxRequestsPerSocket = 100;
   // Idle clients cannot hold a socket indefinitely, including incomplete bodies.
-  server.setTimeout(15000, socket => socket.destroy());
+  server.setTimeout(60000, socket => socket.destroy());
   return server;
 }
 
